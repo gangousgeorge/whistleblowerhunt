@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🎯 Whistleblower Hunt</title>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.21.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8.5/dist/teachablemachine-image.min.js"></script>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #000; display: flex; align-items: center; justify-content: center; min-height: 100vh; overflow: hidden; font-family: 'Courier New', monospace; }
+canvas { display: block; cursor: crosshair; }
+#cam-panel { position: fixed; bottom: 10px; right: 10px; background: rgba(0,0,0,0.85); border: 2px solid #0f0; border-radius: 4px; padding: 6px; text-align: center; }
+#webcam { width: 140px; height: 105px; display: block; }
+#cam-status { color: #0f0; font-size: 11px; margin-top: 3px; }
+#cam-label { font-size: 12px; margin-top: 2px; font-weight: bold; }
+#shoot-indicator { font-size: 13px; margin-top: 3px; height: 18px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="cam-panel">
+  <video id="webcam" autoplay playsinline muted></video>
+  <div id="cam-status">⏳ Loading model...</div>
+  <div id="cam-label" style="color:#ff0">—</div>
+  <div id="shoot-indicator"></div>
+</div>
+<script>
+const MODEL_URL = 'https://teachablemachine.withgoogle.com/models/CotVDENN_/';
+const c = document.getElementById('c');
+const ctx = c.getContext('2d');
+const W = c.width  = Math.min(window.innerWidth,  900);
+const H = c.height = Math.min(window.innerHeight - 4, 580);
+
+/* ── Characters ── */
+const CHARS = [
+  { name:'Suchir Balaji',  org:'OpenAI',       suit:'#3b5bdb', hair:'#111',     skin:'#c68642' },
+  { name:'John Barnett',   org:'Boeing',        suit:'#2b8a3e', hair:'#7b3a10',  skin:'#ffe0bd' },
+  { name:'Joshua Dean',    org:'Spirit Aero',   suit:'#c92a2a', hair:'#2f4f4f',  skin:'#ffe0bd' },
+  { name:'Ed Newton-Rex',  org:'Stability AI',  suit:'#7048e8', hair:'#8b5e3c',  skin:'#ffe0bd' },
+  { name:'Edward Snowden', org:'NSA / CIA',     suit:'#e8590c', hair:'#111',     skin:'#ffe0bd' },
+];
+
+/* ── State ── */
+let gs='TITLE', score=0, round=1, shots=3, frame=0;
+let targets=[], sparks=[];
+let cX=W/2, cY=H/2, muzzle=0;
+let dogOn=false, dogT=0;
+let endWait=0;
+let tmModel=null, tmClasses=[];
+// Shoot-only-on-pew-pew
+let pewDwellT=0;
+const SHOOT_CLASS = 'pew pew'; // exact label from model (case-insensitive match used below)
+const SHOOT_CONF  = 0.85;
+const DWELL_FRAMES = 50; // ~0.8s at 60fps
+
+/* ── Teachable Machine ── */
+(async () => {
+  const st = document.getElementById('cam-status');
+  const lb = document.getElementById('cam-label');
+  const si = document.getElementById('shoot-indicator');
+  try {
+    tmModel = await tmImage.load(MODEL_URL + 'model.json', MODEL_URL + 'metadata.json');
+    tmClasses = tmModel.getClassLabels();
+    st.textContent = '✅ ' + tmClasses.length + ' classes loaded';
+    lb.textContent = tmClasses.join(' · ');
+
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 224, height: 224 } });
+    const vid = document.getElementById('webcam');
+    vid.srcObject = stream;
+    await new Promise(r => vid.onloadedmetadata = r);
+    vid.play();
+
+    (async function loop() {
+      try {
+        const preds = await tmModel.predict(vid);
+        // Find highest confidence prediction
+        const mx = preds.reduce((a, b) => a.probability > b.probability ? a : b);
+        const cls = mx.className.toLowerCase().trim();
+        const conf = mx.probability;
+
+        lb.textContent = `${mx.className}: ${(conf * 100).toFixed(0)}%`;
+
+        // Move crosshair based on dominant class (all classes control aim)
+        if (conf > 0.5) {
+          const idx = tmClasses.map(n => n.toLowerCase().trim()).indexOf(cls);
+          if (idx >= 0) {
+            const segW = W / tmClasses.length;
+            cX += (segW * idx + segW / 2 - cX) * 0.13;
+            cY += (H * 0.38 - cY) * 0.06;
+          }
+        }
+
+        // SHOOT ONLY on "pew pew" class
+        const isPewPew = cls === SHOOT_CLASS.toLowerCase().trim();
+        if (isPewPew && conf > SHOOT_CONF) {
+          pewDwellT++;
+          const pct = Math.min(pewDwellT / DWELL_FRAMES, 1);
+          si.textContent = `🔫 ${'█'.repeat(Math.round(pct * 8))}${'░'.repeat(8 - Math.round(pct * 8))}`;
+          si.style.color = '#f00';
+          if (pewDwellT >= DWELL_FRAMES) {
+            shoot();
+            pewDwellT = 0;
+          }
+        } else {
+          pewDwellT = 0;
+          if (cls.includes('let live') || cls.includes('live')) {
+            si.textContent = '🕊️ Let live';
+            si.style.color = '#0f0';
+          } else {
+            si.textContent = '';
+          }
+        }
+      } catch(e) {}
+      requestAnimationFrame(loop);
+    })();
+  } catch(e) {
+    st.textContent = '⚠️ Mouse only – ' + e.message;
+  }
+})();
+
+/* ── Audio ── */
+let ac;
+function boop(f, t='sawtooth', d=0.15, v=0.3, f2) {
+  try {
+    if (!ac) ac = new (window.AudioContext || window.webkitAudioContext)();
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.connect(g); g.connect(ac.destination);
+    o.type = t; o.frequency.value = f;
+    if (f2) o.frequency.exponentialRampToValueAtTime(f2, ac.currentTime + d);
+    g.gain.setValueAtTime(v, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + d);
+    o.start(); o.stop(ac.currentTime + d);
+  } catch(e) {}
+}
+
+/* ── Input ── */
+c.addEventListener('mousemove', e => {
+  const r = c.getBoundingClientRect(), sx = W/r.width, sy = H/r.height;
+  cX = (e.clientX - r.left) * sx;
+  cY = (e.clientY - r.top)  * sy;
+});
+c.addEventListener('click', () => {
+  if (gs === 'PLAYING') shoot();
+  if (gs === 'TITLE')   startGame();
+  if (gs === 'WIN')     { gs = 'TITLE'; score = 0; round = 1; }
+});
+c.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const r = c.getBoundingClientRect(), t = e.touches[0], sx = W/r.width, sy = H/r.height;
+  cX = (t.clientX - r.left) * sx;
+  cY = (t.clientY - r.top)  * sy;
+  if (gs === 'PLAYING') shoot();
+  if (gs === 'TITLE')   startGame();
+  if (gs === 'WIN')     { gs = 'TITLE'; score = 0; round = 1; }
+}, { passive: false });
+
+/* ── Game Logic ── */
+function startGame() {
+  gs = 'PLAYING'; score = 0; round = 1; shots = 3;
+  targets = []; sparks = []; dogOn = false; endWait = 0;
+  spawnWave();
+}
+
+function spawnWave() {
+  targets = []; shots = 3; dogOn = false; dogT = 0; endWait = 0; pewDwellT = 0;
+  const n = Math.min(1 + Math.floor(round / 2), 3);
+  for (let i = 0; i < n; i++) {
+    const ch = CHARS[Math.floor(Math.random() * CHARS.length)];
+    const fl = Math.random() > 0.5;
+    const spd = (1.8 + round * 0.28) * (fl ? 1 : -1);
+    targets.push({ ...ch,
+      x: fl ? -80 : W + 80,
+      y: 65 + Math.random() * (H * 0.52),
+      vx: spd, vy: -(0.7 + Math.random() * 0.5),
+      alive: true, hit: false, esc: false,
+      fallV: 0, op: 1, af: 0, at: 0
+    });
+  }
+}
+
+function shoot() {
+  if (gs !== 'PLAYING' || shots <= 0) return;
+  shots--; muzzle = 10;
+  boop(180, 'sawtooth', 0.15, 0.35, 45);
+  let hit = false;
+  for (const t of targets) {
+    if (!t.alive || t.hit) continue;
+    if (Math.hypot(cX - t.x, cY - t.y) < 42) {
+      t.hit = true; t.alive = false; t.fallV = 1;
+      score += 10 * round;
+      boop(700, 'sine', 0.4, 0.4, 180);
+      for (let i = 0; i < 14; i++) {
+        const a = Math.random() * Math.PI * 2, s = 2 + Math.random() * 4;
+        sparks.push({ x: t.x, y: t.y, vx: Math.cos(a)*s, vy: Math.sin(a)*s - 2, l: 55, ml: 55, c: t.suit, size: 4 });
+      }
+      hit = true; break;
+    }
+  }
+  if (!hit && shots === 0) {
+    const missed = targets.filter(t => t.alive && !t.hit && !t.esc).length;
+    if (missed > 0) { dogOn = true; dogT = 220; boop(200, 'sine', 0.6, 0.3, 90); }
+  }
+}
+
+/* ── Draw helpers ── */
+function cloud(cx, cy, s) {
+  ctx.fillStyle = 'rgba(255,255,255,.82)';
+  [[0,0,28],[20,-6,22],[40,2,24],[18,12,18]].forEach(([dx,dy,r]) => {
+    ctx.beginPath(); ctx.arc(cx+dx*s, cy+dy*s, r*s, 0, Math.PI*2); ctx.fill();
+  });
+}
+function bush(x, y) {
+  ctx.fillStyle = '#1b5e20';
+  [[0,0,22],[-16,-2,17],[16,-3,15]].forEach(([dx,dy,r]) => {
+    ctx.beginPath(); ctx.arc(x+dx, y+dy, r, 0, Math.PI*2); ctx.fill();
+  });
+  ctx.fillStyle = '#2e7d32'; ctx.beginPath(); ctx.arc(x, y-8, 13, 0, Math.PI*2); ctx.fill();
+}
+
+function drawChar(t) {
+  const x = t.x, y = t.y, fl = Math.sin(t.af * 0.9) * 14;
+  ctx.save(); ctx.globalAlpha = t.op;
+  if (t.hit) { ctx.translate(x, y); ctx.rotate(t.fallV * 0.08); ctx.translate(-x, -y); }
+
+  const fs = Math.round(W/68);
+  ctx.font = `bold ${fs}px "Courier New"`; ctx.textAlign = 'center';
+  ctx.strokeStyle = '#000'; ctx.lineWidth = 3;
+  ctx.strokeText(t.name, x, y-54); ctx.fillStyle = '#fff'; ctx.fillText(t.name, x, y-54);
+  ctx.font = `${Math.round(fs*.75)}px "Courier New"`;
+  ctx.fillStyle = '#ffd700'; ctx.strokeText(`[${t.org}]`, x, y-40); ctx.fillText(`[${t.org}]`, x, y-40);
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,.18)'; ctx.beginPath(); ctx.ellipse(x, y+30, 18, 5, 0, 0, Math.PI*2); ctx.fill();
+  // Legs
+  ctx.fillStyle = '#263238'; ctx.fillRect(x-10, y+14, 8, 18); ctx.fillRect(x+2, y+14, 8, 18);
+  ctx.fillStyle = '#111'; ctx.fillRect(x-13, y+30, 12, 5); ctx.fillRect(x+1, y+30, 12, 5);
+  // Body/suit
+  ctx.fillStyle = t.suit; ctx.fillRect(x-13, y-14, 26, 30);
+  ctx.fillStyle = 'rgba(255,255,255,.22)';
+  ctx.beginPath(); ctx.moveTo(x,y-14); ctx.lineTo(x-6,y+5); ctx.lineTo(x,y+2); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(x,y-14); ctx.lineTo(x+6,y+5); ctx.lineTo(x,y+2); ctx.closePath(); ctx.fill();
+  // Document prop
+  ctx.fillStyle = '#fff'; ctx.fillRect(x+13, y-4, 15, 20);
+  ctx.fillStyle = '#aaa'; ctx.fillRect(x+15,y-1,11,2); ctx.fillRect(x+15,y+3,11,2); ctx.fillRect(x+15,y+7,7,2);
+  ctx.font = '8px sans-serif'; ctx.fillStyle = '#e53935'; ctx.fillText('TOP', x+14, y-5);
+  // Arms flapping
+  ctx.strokeStyle = t.suit; ctx.lineWidth = 7; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x-13, y-5); ctx.lineTo(x-30, y-5+fl); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x+13, y-5); ctx.lineTo(x+30, y-5-fl); ctx.stroke();
+  // Head
+  ctx.fillStyle = t.skin; ctx.beginPath(); ctx.arc(x, y-24, 15, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = t.hair; ctx.beginPath(); ctx.arc(x, y-30, 13, Math.PI, Math.PI*2); ctx.fill(); ctx.fillRect(x-13, y-31, 26, 7);
+  ctx.fillStyle = '#000'; ctx.fillRect(x-7, y-28, 4, 4); ctx.fillRect(x+3, y-28, 4, 4);
+  ctx.fillStyle = '#4fc3f7'; ctx.fillRect(x-6, y-27, 2, 2); ctx.fillRect(x+4, y-27, 2, 2);
+  ctx.strokeStyle = '#5d4037'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  if (t.hit) { ctx.moveTo(x-5, y-17); ctx.lineTo(x+5, y-17); }
+  else { ctx.arc(x, y-17, 5, 0.1, Math.PI-0.1); }
+  ctx.stroke();
+  ctx.restore(); ctx.textAlign = 'left';
+}
+
+function drawDog() {
+  if (!dogOn) return;
+  const db = Math.sin(frame * 0.25) * 5;
+  const dx = W/2, dy = H * 0.67 + db;
+  ctx.fillStyle = '#c8a44a'; ctx.fillRect(dx-28, dy-38, 56, 46);
+  ctx.beginPath(); ctx.arc(dx, dy-52, 24, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#9a7830';
+  ctx.beginPath(); ctx.ellipse(dx-18, dy-70, 9, 22, -0.25, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(dx+18, dy-70, 9, 22,  0.25, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#ffe0bd'; ctx.beginPath(); ctx.ellipse(dx, dy-48, 16, 12, 0, 0, Math.PI*2); ctx.fill();
+  ctx.strokeStyle = '#000'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(dx-9, dy-56, 4, Math.PI+0.3, Math.PI*2-0.3); ctx.stroke();
+  ctx.beginPath(); ctx.arc(dx+9, dy-56, 4, Math.PI+0.3, Math.PI*2-0.3); ctx.stroke();
+  ctx.fillStyle = '#e53935'; ctx.beginPath(); ctx.arc(dx, dy-44, 10, 0, Math.PI); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.fillRect(dx-9, dy-46, 18, 4);
+  ctx.fillStyle = '#ffd600'; ctx.font = `bold ${Math.round(W/30)}px "Courier New"`; ctx.textAlign = 'center';
+  ctx.strokeStyle = '#000'; ctx.lineWidth = 4;
+  ctx.strokeText('HA! HA! HA!', dx, dy-84+db); ctx.fillText('HA! HA! HA!', dx, dy-84+db);
+  ctx.textAlign = 'left';
+}
+
+function drawHUD() {
+  ctx.fillStyle = 'rgba(0,0,0,.9)'; ctx.fillRect(0, H-48, W, 48);
+  ctx.strokeStyle = '#e65100'; ctx.lineWidth = 2; ctx.strokeRect(0, H-48, W, 2);
+  const fs = Math.round(W/46);
+  ctx.font = `bold ${fs}px "Courier New"`;
+  ctx.fillStyle = '#ff6f00'; ctx.fillText(`SCORE: ${String(score).padStart(7,'0')}`, 14, H-18);
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.fillText(`ROUND ${round}/10`, W/2, H-18); ctx.textAlign = 'left';
+  ctx.fillStyle = '#aaa'; ctx.font = `${Math.round(W/62)}px "Courier New"`; ctx.fillText('SHOTS:', W-180, H-18);
+  for (let i = 0; i < 3; i++) {
+    const bx = W-100+i*26, by = H-38;
+    if (i < shots) {
+      ctx.fillStyle = '#ffd600'; ctx.fillRect(bx, by, 12, 18);
+      ctx.fillStyle = '#e65100'; ctx.beginPath(); ctx.moveTo(bx,by); ctx.lineTo(bx+6,by-8); ctx.lineTo(bx+12,by); ctx.closePath(); ctx.fill();
+    } else {
+      ctx.strokeStyle = '#444'; ctx.lineWidth = 1; ctx.strokeRect(bx, by, 12, 18);
+    }
+  }
+}
+
+function drawXhair() {
+  // Show charging ring when pew pew is building up
+  if (pewDwellT > 0) {
+    const pct = pewDwellT / DWELL_FRAMES;
+    ctx.strokeStyle = `rgba(255,50,50,${0.3 + pct * 0.7})`;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(cX, cY, 28, -Math.PI/2, -Math.PI/2 + pct * Math.PI * 2);
+    ctx.stroke();
+  }
+  const s = muzzle > 0 ? 1.15 : 1;
+  const col = muzzle > 0 ? '#ffeb3b' : 'rgba(255,40,40,.92)';
+  ctx.save(); ctx.translate(cX, cY); ctx.scale(s, s);
+  ctx.strokeStyle = col; ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(-28,0); ctx.lineTo(-9,0); ctx.moveTo(9,0); ctx.lineTo(28,0);
+  ctx.moveTo(0,-28); ctx.lineTo(0,-9); ctx.moveTo(0,9); ctx.lineTo(0,28);
+  ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, 9, 0, Math.PI*2); ctx.stroke();
+  ctx.fillStyle = col; ctx.beginPath(); ctx.arc(0, 0, 3, 0, Math.PI*2); ctx.fill();
+  if (muzzle > 0) {
+    ctx.fillStyle = `rgba(255,200,0,${muzzle/10})`;
+    ctx.beginPath(); ctx.arc(0, 0, 22, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawTitle() {
+  ctx.fillStyle = 'rgba(0,0,0,.8)'; ctx.fillRect(0, 0, W, H);
+  const blink = (frame % 60) < 30;
+  ctx.fillStyle = '#ffd600'; ctx.font = `bold ${Math.round(W/13)}px "Courier New"`; ctx.textAlign = 'center';
+  ctx.strokeStyle = '#b71c1c'; ctx.lineWidth = 6;
+  ctx.strokeText('🎯 WHISTLEBLOWER', W/2, H/2-55); ctx.fillText('🎯 WHISTLEBLOWER', W/2, H/2-55);
+  ctx.strokeText('HUNT', W/2, H/2+5); ctx.fillText('HUNT', W/2, H/2+5);
+  ctx.globalAlpha = blink ? 1 : 0.25;
+  ctx.fillStyle = '#fff'; ctx.font = `${Math.round(W/40)}px "Courier New"`;
+  ctx.fillText('► CLICK / TAP TO START ◄', W/2, H/2+55); ctx.globalAlpha = 1;
+  ctx.fillStyle = '#ffd700'; ctx.font = `${Math.round(W/62)}px "Courier New"`;
+  ctx.fillText('🔫 "pew pew" gesture = SHOOT  |  🕊️ "let live" gesture = hold fire', W/2, H/2+80);
+  ctx.fillStyle = '#aaa'; ctx.font = `${Math.round(W/70)}px "Courier New"`;
+  ctx.fillText('Suchir Balaji · John Barnett · Joshua Dean · Ed Newton-Rex · Edward Snowden', W/2, H/2+100);
+  ctx.textAlign = 'left';
+}
+
+function drawWin() {
+  ctx.fillStyle = 'rgba(0,0,0,.85)'; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#ffd600'; ctx.font = `bold ${Math.round(W/13)}px "Courier New"`; ctx.textAlign = 'center';
+  ctx.strokeStyle = '#1b5e20'; ctx.lineWidth = 6;
+  ctx.strokeText('🏆 MISSION', W/2, H/2-40); ctx.fillText('🏆 MISSION', W/2, H/2-40);
+  ctx.strokeText('COMPLETE', W/2, H/2+20); ctx.fillText('COMPLETE', W/2, H/2+20);
+  ctx.fillStyle = '#fff'; ctx.font = `${Math.round(W/34)}px "Courier New"`;
+  ctx.fillText(`SCORE: ${String(score).padStart(7,'0')}`, W/2, H/2+66);
+  ctx.fillStyle = '#888'; ctx.font = `${Math.round(W/56)}px "Courier New"`;
+  ctx.fillText('Click to play again', W/2, H/2+98);
+  ctx.textAlign = 'left';
+}
+
+/* ── Main loop ── */
+function loop() {
+  frame++; if (muzzle > 0) muzzle--;
+
+  // Background
+  const g = ctx.createLinearGradient(0, 0, 0, H*0.72);
+  g.addColorStop(0, '#0d47a1'); g.addColorStop(1, '#64b5f6');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  cloud(W*0.12, 52, 0.85); cloud(W*0.45, 36, 1.0); cloud(W*0.78, 60, 0.72);
+  const gy = H * 0.72;
+  ctx.fillStyle = '#388e3c'; ctx.fillRect(0, gy, W, H-gy);
+  ctx.fillStyle = '#43a047'; ctx.fillRect(0, gy, W, 10);
+  [60, 200, 390, 580, 740].forEach(bx => bush(bx, gy+4));
+
+  if (gs === 'TITLE') { drawTitle(); return requestAnimationFrame(loop); }
+  if (gs === 'WIN')   { drawWin();   return requestAnimationFrame(loop); }
+
+  // Sparks
+  sparks.forEach(p => { p.x+=p.vx; p.y+=p.vy; p.vy+=0.25; p.l--; });
+  sparks = sparks.filter(p => p.l > 0);
+  sparks.forEach(p => {
+    ctx.globalAlpha = p.l/p.ml; ctx.fillStyle = p.c;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size*(p.l/p.ml), 0, Math.PI*2); ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+
+  // Targets
+  targets.forEach(t => {
+    t.at++; if (t.at > 7) { t.af++; t.at = 0; }
+    if (!t.alive) {
+      if (t.hit) { t.fallV += 0.55; t.y += t.fallV; t.op = Math.max(0, t.op - 0.014); }
+      return;
+    }
+    t.x += t.vx; t.y += t.vy;
+    if (t.y < 38 || t.y > H*0.68) t.vy *= -1;
+    if (t.x < -120 || t.x > W+120) { t.alive = false; t.esc = true; }
+  });
+  targets.forEach(drawChar);
+
+  if (dogOn) { dogT--; if (dogT <= 0) dogOn = false; drawDog(); }
+  drawHUD();
+  drawXhair();
+
+  // Round end
+  const living = targets.filter(t => t.alive);
+  if (living.length === 0 || shots === 0) {
+    endWait++;
+    if (endWait > 95) {
+      endWait = 0; round++;
+      if (round > 10) gs = 'WIN';
+      else spawnWave();
+    }
+  }
+
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
